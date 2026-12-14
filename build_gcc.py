@@ -159,7 +159,6 @@ def main():
             pass
     print("Compiled all objects!")
 
-    sym_lds = os.path.join(sdk_root, "sdk/common_project_files/misc/da14585_symbols.lds")
     sys_lib = os.path.join(sdk_root, "sdk/platform/system_library/output/IAR/da14585_586.a")
     elf = os.path.join(BUILD_DIR, "hmclock.elf")
     bin_file = os.path.join(BUILD_DIR, "hmclock.bin")
@@ -170,7 +169,7 @@ def main():
         "--specs=nano.specs", "-Wl,--gc-sections",
         f"-L{os.path.join(sdk_root, 'sdk/common_project_files/ldscripts')}",
         f"-L{os.path.join(sdk_root, 'sdk/common_project_files/misc')}",
-        f"-T{lds_out}", f"-T{sym_lds}",
+        f"-T{lds_out}",
         "-Wl,-Map=" + os.path.join(BUILD_DIR, "hmclock.map"),
         "-o", elf,
     ] + objs + [sys_lib, "-lgcc", "-lc", "-lnosys"]
