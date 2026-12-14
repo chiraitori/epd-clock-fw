@@ -24,34 +24,57 @@ jobs:
       - name: Verify build scripts syntax
         run: python3 -m py_compile build_gcc.py scripts/package_release.py fontool/mkvnfont.py
 
-      - name: Check Renesas SDK secret
+      - name: Check Renesas SDK source
         id: sdk
         env:
+          DEPLOY_KEY: ${{ secrets.DA145XX_SDK_DEPLOY_KEY }}
           SDK_URL: ${{ secrets.DA145XX_SDK_URL }}
         run: |
-          if [ -n "$SDK_URL" ]; then
+          if [ -n "$DEPLOY_KEY" ]; then
+            echo "mode=deploy_key" >> "$GITHUB_OUTPUT"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$SDK_URL" ]; then
+            echo "mode=url" >> "$GITHUB_OUTPUT"
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
+            echo "mode=none" >> "$GITHUB_OUTPUT"
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "DA145XX_SDK_URL secret is not configured. Skipping ARM GCC compile."
-            echo "Set repo secret DA145XX_SDK_URL to a direct download link for SDK_6.0.22.1401.zip to enable automated firmware builds & tag releases."
+            echo "Neither DA145XX_SDK_DEPLOY_KEY nor DA145XX_SDK_URL is configured. Skipping ARM GCC compile."
           fi
+
+      - name: Checkout private Renesas SDK repo
+        if: steps.sdk.outputs.mode == 'deploy_key'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DA145XX_SDK_REPO || 'chiraitori/da145xx-sdk-private' }}
+          ssh-key: ${{ secrets.DA145XX_SDK_DEPLOY_KEY }}
+          path: _sdk_repo
+          fetch-depth: 1
 
       - name: Install ARM GCC toolchain
         if: steps.sdk.outputs.available == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi unzip
+          sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi unzip
 
-      - name: Download & extract Renesas DA145xx SDK
+      - name: Extract Renesas DA145xx SDK
         if: steps.sdk.outputs.available == 'true'
         env:
+          SDK_MODE: ${{ steps.sdk.outputs.mode }}
           SDK_URL: ${{ secrets.DA145XX_SDK_URL }}
         run: |
           mkdir -p /tmp/da145xx_sdk
-          curl -fL "$SDK_URL" -o /tmp/sdk.zip
-          unzip -q /tmp/sdk.zip -d /tmp/da145xx_sdk
-          SDK_PATH=$(dirname "$(dirname "$(dirname "$(find /tmp/da145xx_sdk -name ldscript_DA14585_586.lds.S | head -n 1)")")")
+          if [ "$SDK_MODE" = "deploy_key" ]; then
+            ZIP_FILE=$(find _sdk_repo -maxdepth 2 -name '*.zip' | head -n 1)
+            unzip -q "$ZIP_FILE" -d /tmp/da145xx_sdk
+            rm -rf _sdk_repo
+          else
+            curl -fL "$SDK_URL" -o /tmp/sdk.zip
+            unzip -q /tmp/sdk.zip -d /tmp/da145xx_sdk
+          fi
+          LDS_FILE=$(find /tmp/da145xx_sdk -path '*/sdk/common_project_files/ldscripts/ldscript_DA14585_586.lds.S' | head -n 1)
+          SDK_PATH=$(dirname "$(dirname "$(dirname "$(dirname "$LDS_FILE")")")")
+          echo "Resolved DA145XX_SDK=$SDK_PATH"
           echo "DA145XX_SDK=$SDK_PATH" >> "$GITHUB_ENV"
 
       - name: Compile DA14585 firmware & package artifacts
