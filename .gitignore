@@ -1,0 +1,11 @@
+build_gcc/
+dist/
+fontool/__pycache__/
+fontool/preview_*.png
+*.o
+*.elf
+*.map
+*.pyc
+__pycache__/
+.DS_Store
+Thumbs.db
