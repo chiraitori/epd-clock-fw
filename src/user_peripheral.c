@@ -65,8 +65,8 @@ int clock_fixup_count;                         // 时钟修正计数器
 static int first_timer_trigger = 0;            // 标志：是否为第一次定时器触发（用于整分钟对齐）
 static int first_update_seconds = 0;           // 第一次触发时需要更新的秒数
 
-// EPD版本信息（volatile确保不被优化，用于版本检测）
-const volatile u32 epd_version[3] = {0xF9A51379, ~0xF9A51379, EPD_VERSION};
+// EPD版本信息（used/volatile确保不被链接器--gc-sections裁剪，用于OTA/WEB版本检测）
+const volatile u32 epd_version[3] __attribute__((used)) = {0xF9A51379, ~0xF9A51379, EPD_VERSION};
 
 extern int year,month,hour,minute; // 当前时间变量
 extern int second; // 当前秒数，用于计算到整分钟的剩余时间

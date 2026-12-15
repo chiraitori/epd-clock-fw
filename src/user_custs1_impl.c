@@ -390,11 +390,11 @@ void clock_set(uint8_t *buf)
 
 void clock_push(void)
 {
-    struct custs1_val_set_req *req = KE_MSG_ALLOC_DYN(CUSTS1_VAL_SET_REQ, prf_get_task_from_id(TASK_ID_CUSTS1), TASK_APP, custs1_val_set_req, 25);
+    struct custs1_val_set_req *req = KE_MSG_ALLOC_DYN(CUSTS1_VAL_SET_REQ, prf_get_task_from_id(TASK_ID_CUSTS1), TASK_APP, custs1_val_set_req, 27);
 
     req->conidx = app_env->conidx;
     req->handle = SVC1_IDX_LONG_VALUE_VAL;
-    req->length = 25;
+    req->length = 27;
     req->value[0] = year&0xff;
     req->value[1] = year>>8;
     req->value[2] = month;
@@ -420,6 +420,8 @@ void clock_push(void)
     req->value[22] = timer_state;
     req->value[23] = tz2_offset_min&0xff;
     req->value[24] = (tz2_offset_min>>8)&0xff;
+    req->value[25] = EPD_VERSION&0xff;
+    req->value[26] = (EPD_VERSION>>8)&0xff;
     KE_MSG_SEND(req);
 }
 

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,7 @@ def main():
     version = sys.argv[1] if len(sys.argv) > 1 else "v1.0.0"
     os.makedirs(DIST_DIR, exist_ok=True)
 
-    cmd = [sys.executable, os.path.join(ROOT, "build_gcc.py")]
+    cmd = [sys.executable, os.path.join(ROOT, "build_gcc.py"), "--version", version]
     if len(sys.argv) > 2:
         cmd += ["--sdk", sys.argv[2]]
     subprocess.run(cmd, check=True)
@@ -35,9 +36,17 @@ def main():
 
     code = open(bin_src, "rb").read()
     crc = zlib.crc32(code) & 0xFFFFFFFF
+    epd_ver = 0
+    cfg_path = os.path.join(ROOT, "src", "config", "user_config.h")
+    if os.path.exists(cfg_path):
+        m = re.search(r"#define\s+EPD_VERSION\s+(0x[0-9a-fA-F]+|\d+)", open(cfg_path, encoding="utf-8", errors="ignore").read())
+        if m:
+            epd_ver = int(m.group(1), 0) & 0xFFFFFFFF
 
     manifest = {
         "version": version,
+        "epd_version": f"0x{epd_ver:08X}",
+        "build_code": epd_ver & 0xFFFF,
         "target": "HMCLOCK_OTA",
         "panels": ["212x104", "250x128", "296x128"],
         "firmware_img": "hmclock.img",

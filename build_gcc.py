@@ -1,6 +1,7 @@
 import argparse
 import concurrent.futures
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -184,11 +185,17 @@ def main():
     if len(code) > MAX_OTA_BIN_BYTES:
         raise RuntimeError(f"hmclock.bin ({len(code)} B) exceeds 16-bit OTA limit ({MAX_OTA_BIN_BYTES} B)")
     crc = zlib.crc32(code) & 0xFFFFFFFF
+    epd_ver = 0
+    cfg_path = os.path.join(PROJ_DIR, "src", "config", "user_config.h")
+    if os.path.exists(cfg_path):
+        m = re.search(r"#define\s+EPD_VERSION\s+(0x[0-9a-fA-F]+|\d+)", open(cfg_path, encoding="utf-8", errors="ignore").read())
+        if m:
+            epd_ver = int(m.group(1), 0) & 0xFFFFFFFF
     ver = args.version.encode("ascii")[:15].ljust(16, b"\x00")
-    hdr = struct.pack("<HBBII16sII28s", 0x5170, 0xAA, 0x00, len(code), crc, ver, 0, 0, b"\x00" * 28)
+    hdr = struct.pack("<HBBII16sII28s", 0x5170, 0xAA, 0x00, len(code), crc, ver, epd_ver, 0, b"\x00" * 28)
     open(img_file, "wb").write(hdr + code)
     print(f"BUILT hmclock.bin ({len(code)} bytes, headroom {MAX_OTA_BIN_BYTES - len(code)} bytes)")
-    print(f"BUILT hmclock.img ({len(hdr)+len(code)} bytes), CRC=0x{crc:08X}")
+    print(f"BUILT hmclock.img ({len(hdr)+len(code)} bytes), CRC=0x{crc:08X}, EPD_VERSION=0x{epd_ver:08X}")
 
 
 if __name__ == "__main__":
