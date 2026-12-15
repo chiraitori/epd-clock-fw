@@ -306,15 +306,15 @@ static void app_clock_timer_cb(void)
 	if(clock_quiet() || anim_active)
 		return;
 
-	// Keep minute/10-minute updates flicker-free; full anti-ghosting clean every 4h or new day.
-	if(stat>=4 || (stat>=3 && (hour%4)==0)){
+	// Keep minute updates flicker-free; fast-clean hourly and full-clean every 6h or new day.
+	if(stat>=4 || (stat>=3 && (hour%6)==0)){
 		flags = DRAW_BT | UPDATE_FULL;
+	}else if(stat>=3){
+		flags = DRAW_BT | UPDATE_FAST;
 	}else{
 		flags = DRAW_BT | UPDATE_FLY;
 	}
 
-	if(app_connection_idx==-1)
-		user_app_adv_start();
 	clock_draw(flags);
 }
 
