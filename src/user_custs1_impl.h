@@ -87,6 +87,8 @@ void clock_draw(int full);
 void ldate_inc(void);
 void date_inc(void);
 int clock_quiet(void);
+void clock_nv_load(void);
+void clock_nv_save(void);
 extern int clock_img_rx;
 extern uint8_t anim_active;
 void anim_stop(int redraw);

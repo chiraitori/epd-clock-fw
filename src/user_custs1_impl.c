@@ -149,6 +149,7 @@ static u8   timer_state = 0;        // 0=idle, 1=running, 2=paused, 3=done
 static int16_t tz2_offset_min = 120;// 2nd timezone delta from local (default +2h Tokyo)
 static char tz2_label[12] = "TOKYO";
 int clock_img_rx = 0;                    // an image transfer is in progress
+static u8 epd_refreshing = 0;
 
 
 static int get_lunar_mdays(int mon, int *yinfo_out)
@@ -494,6 +495,182 @@ static int img_load(void)
         img_valid = 1;
     }
     return 1;
+}
+
+
+/****************************************************************************************/
+/* Wear-leveled non-volatile clock & settings store (0x3f000..0x3ffff, 32 x 128B slots) */
+
+#define NV_MAGIC    0x544D4843u     // "CHMT"
+#define NV_ADDR     0x3f000         // unused 4K sector above IMG_ADDR (0x3b000..0x3efff)
+#define NV_SLOT_SZ  128
+#define NV_SLOTS    (4096 / NV_SLOT_SZ)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t seq;
+    uint16_t year;
+    uint8_t  month;
+    uint8_t  date;
+    uint8_t  hour;
+    uint8_t  minute;
+    uint8_t  second;
+    uint8_t  wday;
+    uint8_t  l_year;
+    uint8_t  l_month;
+    uint8_t  l_date;
+    uint8_t  clock_face;
+    uint8_t  h24_format;
+    int8_t   sleep_begin;
+    int8_t   sleep_end;
+    uint8_t  reserved0;
+    int16_t  tz2_offset_min;
+    uint16_t reserved1;
+    int32_t  cal_minute;
+    int32_t  fixup_value;
+    int32_t  ev_day;
+    char     tz2_label[12];
+    char     ev_text[40];
+    uint8_t  pad[32];
+    uint32_t crc;
+} clock_nv_t;
+
+static uint32_t nv_seq = 0;
+static uint8_t  nv_next_slot = 0;
+static uint8_t  nv_dirty = 0;
+
+static int clock_nv_valid(const clock_nv_t *r)
+{
+    if(r->magic != NV_MAGIC)
+        return 0;
+    if(crc32(0, r, sizeof(*r) - 4) != r->crc)
+        return 0;
+    if(r->cal_minute < 0)
+        return 0;
+    if(r->year < 2020 || r->year > 2099)
+        return 0;
+    if(r->month >= 12 || r->date >= 31 || r->wday >= 7)
+        return 0;
+    if(r->hour >= 24 || r->minute >= 60 || r->second >= 60)
+        return 0;
+    if(r->l_year >= 32 || (r->l_month & 0x7f) >= 12 || r->l_date >= 30)
+        return 0;
+    if(r->clock_face >= FACE_COUNT)
+        return 0;
+    if(r->tz2_offset_min < -840 || r->tz2_offset_min > 840)
+        return 0;
+    return 1;
+}
+
+static void clock_nv_write(void)
+{
+    clock_nv_t rec;
+
+    memset(&rec, 0, sizeof(rec));
+    rec.magic = NV_MAGIC;
+    rec.seq   = ++nv_seq;
+    rec.year  = (uint16_t)year;
+    rec.month = (uint8_t)month;
+    rec.date  = (uint8_t)date;
+    rec.hour  = (uint8_t)hour;
+    rec.minute= (uint8_t)minute;
+    rec.second= (uint8_t)second;
+    rec.wday  = (uint8_t)wday;
+    rec.l_year= (uint8_t)l_year;
+    rec.l_month = (uint8_t)l_month;
+    rec.l_date= (uint8_t)l_date;
+    rec.clock_face = (uint8_t)clock_face;
+    rec.h24_format = h24_format ? 1 : 0;
+    rec.sleep_begin = (int8_t)sleep_begin;
+    rec.sleep_end   = (int8_t)sleep_end;
+    rec.tz2_offset_min = tz2_offset_min;
+    rec.cal_minute  = cal_minute;
+    rec.fixup_value = clock_fixup_value;
+    rec.ev_day      = ev_day;
+    memcpy(rec.tz2_label, tz2_label, sizeof(rec.tz2_label) - 1);
+    memcpy(rec.ev_text, ev_text, sizeof(rec.ev_text) - 1);
+    rec.crc = crc32(0, &rec, sizeof(rec) - 4);
+
+    fspi_init();
+    if(nv_next_slot >= NV_SLOTS){
+        sf_sector_erase(ERASE_4K, NV_ADDR, 1);
+        nv_next_slot = 0;
+    }
+    sf_page_write(NV_ADDR + (int)nv_next_slot * NV_SLOT_SZ, (u8 *)&rec, NV_SLOT_SZ);
+    sf_wait();
+    fspi_exit();
+
+    nv_next_slot++;
+    nv_dirty = 0;
+}
+
+void clock_nv_load(void)
+{
+    clock_nv_t rec;
+    uint32_t best_seq = 0;
+    int i, last_used = -1, best_idx = -1;
+
+    (void)sizeof(char[(sizeof(clock_nv_t) == NV_SLOT_SZ) ? 1 : -1]);
+
+    fspi_init();
+    for(i = 0; i < NV_SLOTS; i++){
+        const uint32_t *w = (const uint32_t *)&rec;
+        int j;
+        sf_read(NV_ADDR + i * NV_SLOT_SZ, NV_SLOT_SZ, (u8 *)&rec);
+        for(j = 0; j < NV_SLOT_SZ / 4; j++){
+            if(w[j] != 0xffffffffu){
+                last_used = i;
+                break;
+            }
+        }
+        if(clock_nv_valid(&rec) && (best_idx < 0 || rec.seq > best_seq)){
+            best_seq = rec.seq;
+            best_idx = i;
+        }
+    }
+    if(best_idx >= 0)
+        sf_read(NV_ADDR + best_idx * NV_SLOT_SZ, NV_SLOT_SZ, (u8 *)&rec);
+    fspi_exit();
+
+    nv_next_slot = (uint8_t)(last_used + 1);
+    if(best_idx < 0)
+        return;
+
+    nv_seq = rec.seq;
+    year   = rec.year;
+    month  = rec.month;
+    date   = rec.date;
+    hour   = rec.hour;
+    minute = rec.minute;
+    second = rec.second;
+    wday   = rec.wday;
+    l_year = rec.l_year;
+    l_month= rec.l_month;
+    l_date = rec.l_date;
+    clock_face = rec.clock_face;
+    h24_format = rec.h24_format ? 1 : 0;
+    sleep_begin = (rec.sleep_begin >= 0 && rec.sleep_begin <= 23) ? rec.sleep_begin : -1;
+    sleep_end   = (rec.sleep_end   >= 0 && rec.sleep_end   <= 23) ? rec.sleep_end   : -1;
+    tz2_offset_min = rec.tz2_offset_min;
+    cal_minute = rec.cal_minute;
+    clock_fixup_value = rec.fixup_value;
+    ev_day = rec.ev_day;
+    memcpy(tz2_label, rec.tz2_label, sizeof(tz2_label));
+    tz2_label[sizeof(tz2_label) - 1] = 0;
+    memcpy(ev_text, rec.ev_text, sizeof(ev_text));
+    ev_text[sizeof(ev_text) - 1] = 0;
+}
+
+void clock_nv_save(void)
+{
+    if(cal_minute < 0)
+        return;
+    /* SPI Flash shares P0_0/P0_5/P0_6 with the EPD; defer while EPD or OTA owns the bus. */
+    if(ota_state || epd_refreshing || anim_active){
+        nv_dirty = 1;
+        return;
+    }
+    clock_nv_write();
 }
 
 
@@ -1450,7 +1627,6 @@ static __attribute__((noinline)) void face_setup(void)
  * back-to-back writes from resetting the EPD mid-refresh.
  */
 static timer_hnd epd_wait_hnd = EASY_TIMER_INVALID_TIMER;
-static u8 epd_refreshing = 0;
 static u8 epd_wait_ticks = 0;
 static u8 epd_last_mode = UPDATE_FULL;
 static int pending_draw_flags = -1;
@@ -1574,6 +1750,8 @@ void anim_stop(int redraw)
     epd_power(0);
     epd_hw_close();
     arch_set_sleep_mode(ARCH_EXT_SLEEP_ON);
+    if(nv_dirty)
+        clock_nv_save();
     if(redraw)
         clock_draw(DRAW_BT|UPDATE_FAST);
 }
@@ -1601,6 +1779,8 @@ static void epd_wait_timer(void)
         epd_hw_close();
         arch_set_sleep_mode(ARCH_EXT_SLEEP_ON);
 
+        if(nv_dirty)
+            clock_nv_save();
         if(next_flags>=0)
             clock_draw(next_flags);
     }
@@ -1782,6 +1962,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
     switch(v[0]){
     case 0x90:
         h24_format = !h24_format;
+        clock_nv_save();
         clock_draw(DRAW_BT|UPDATE_FLY);
         break;
 
@@ -1789,6 +1970,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
     {
         int was_setup = (cal_minute < 0);
         clock_set(v);
+        clock_nv_save();
         clock_draw(DRAW_BT | (was_setup ? UPDATE_FAST : UPDATE_FLY));
         clock_print();
         if(app_connection_idx!=-1)
@@ -1803,6 +1985,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
         printk("Calibration: %d\n", diff_sec);
         clock_fixup_set(diff_sec, cal_minute);
         cal_minute = 0;
+        clock_nv_save();
         if(app_connection_idx!=-1)
             clock_push();
     } break;
@@ -1810,6 +1993,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
     case 0x93:
         clock_face = (v[1] < FACE_COUNT)? v[1] : (v[1] % FACE_COUNT);
         clock_img_rx = 0;
+        clock_nv_save();
         clock_draw(DRAW_BT|UPDATE_FAST);
         if(app_connection_idx!=-1)
             clock_push();
@@ -1818,6 +2002,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
     case 0x94:
         clock_face = (clock_face+1)%FACE_COUNT;
         clock_img_rx = 0;
+        clock_nv_save();
         clock_draw(DRAW_BT|UPDATE_FAST);
         if(app_connection_idx!=-1)
             clock_push();
@@ -1835,6 +2020,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
             sleep_begin = v[1];
             sleep_end = v[2];
         }
+        clock_nv_save();
         clock_draw(DRAW_BT|UPDATE_FLY);
         break;
 
@@ -1855,6 +2041,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
         ev_text[n] = 0;
 
         clock_face = 3;
+        clock_nv_save();
         clock_draw(DRAW_BT | ((prev_face != clock_face)? UPDATE_FAST : UPDATE_FLY));
         if(app_connection_idx!=-1)
             clock_push();
@@ -1900,6 +2087,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
         clock_img_rx = 0;
         img_save();
         clock_face = 2;
+        clock_nv_save();
         clock_draw(DRAW_BT|UPDATE_FLY);
         if(app_connection_idx!=-1)
             clock_push();
@@ -1946,6 +2134,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
             }
         }
         clock_face = 9;
+        clock_nv_save();
         clock_draw(DRAW_BT | ((prev_face != clock_face)? UPDATE_FAST : UPDATE_FLY));
         if(app_connection_idx!=-1)
             clock_push();
@@ -2003,6 +2192,8 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
                 epd_cmd1(0x10, 0x01);
                 epd_power(0);
                 epd_hw_close();
+                if(cal_minute >= 0)
+                    clock_nv_write();
             }
             ota_handle((u8*)v);
             if(v[0] == 0xa3 && ota_total_bytes > 0){

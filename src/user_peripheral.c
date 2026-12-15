@@ -193,6 +193,7 @@ void user_app_init(void)
 	fspi_config(0x00030605); // 配置FSPI接口
 
 	selflash(otp_boot); // 根据OTP启动数据执行自闪存操作
+	clock_nv_load(); // 恢复掉电前保存的时间与表盘设置
 
 	// 初始化EPD屏幕（2.13黑白屏，6个测试点）
 	epd_hw_init(0x23200700, 0x05210006, detect_w, detect_h, detect_mode | ROTATE_3);
@@ -282,6 +283,11 @@ static void app_clock_timer_cb(void)
 	// Refresh battery voltage every 10 minutes
 	if(stat>=2){
 		adc1_update();
+	}
+
+	// Persist time & settings every minute so power loss never drops back to setup
+	if(stat>=1){
+		clock_nv_save();
 	}
 
 	// 正在接收图片时不要重绘，避免破坏传输缓冲区（超时后自动恢复）

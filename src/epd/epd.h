@@ -1,5 +1,8 @@
 
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "user_config.h"
 
 
@@ -25,7 +28,9 @@ int fspi_exit(void);
 int sf_readid(void);
 int sf_sector_erase(int cmd, int addr, int wait);
 int sf_page_write(int addr, u8 *buf, int size);
+int sf_wait(void);
 int sf_read(int addr, int len, u8 *buf);
+uint32_t crc32(uint32_t crc, const void *buf, size_t size);
 int selflash(int otp_boot);
 int ota_handle(u8 *buf);
 
