@@ -12,6 +12,7 @@ typedef unsigned   int  u32;
 
 
 void delay_ms(int ms);
+int mini_sprintf(char *buf, const char *fmt, ...);
 
 // GPIO
 void gpio_config(int index, int mode, int value);

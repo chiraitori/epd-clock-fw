@@ -49,8 +49,10 @@
 #include "adc.h"
 
 #include "epd.h"
+#include <stdarg.h>
 
-#define sprintf siprintf
+#undef sprintf
+#define sprintf mini_sprintf
 
 /*
  * GLOBAL VARIABLES
@@ -79,6 +81,91 @@ extern char *bt_id;
 static uint8_t batt_cal(uint16_t adc_sample);
 static int day_serial(int y, int m, int d);
 int clock_quiet(void);
+
+
+int mini_sprintf(char *buf, const char *fmt, ...)
+{
+    char *p = buf;
+    va_list ap;
+    va_start(ap, fmt);
+
+    while(*fmt){
+        if(*fmt != '%'){
+            *p++ = *fmt++;
+            continue;
+        }
+        fmt++;
+        if(!*fmt)
+            break;
+        if(*fmt == '%'){
+            *p++ = '%';
+            fmt++;
+            continue;
+        }
+        int plus = 0, width = 0;
+        char pad = ' ';
+        if(*fmt == '+'){
+            plus = 1;
+            fmt++;
+        }
+        if(*fmt == '0'){
+            pad = '0';
+            fmt++;
+        }
+        while(*fmt >= '0' && *fmt <= '9')
+            width = width * 10 + (*fmt++ - '0');
+        if(!*fmt)
+            break;
+
+        char spec = *fmt++;
+        if(spec == 's'){
+            const char *s = va_arg(ap, const char *);
+            if(!s) s = "";
+            while(*s)
+                *p++ = *s++;
+        }else if(spec == 'd' || spec == 'x'){
+            char tmp[12];
+            int n = 0;
+            unsigned int u;
+            char sign = 0;
+            if(spec == 'd'){
+                int v = va_arg(ap, int);
+                if(v < 0){
+                    sign = '-';
+                    u = 0u - (unsigned int)v;
+                }else{
+                    if(plus) sign = '+';
+                    u = (unsigned int)v;
+                }
+            }else{
+                u = va_arg(ap, unsigned int);
+            }
+            unsigned int base = (spec == 'x') ? 16u : 10u;
+            do{
+                unsigned int r = u % base;
+                tmp[n++] = (char)(r < 10 ? ('0' + r) : ('a' + r - 10));
+                u /= base;
+            }while(u);
+
+            int total = n + (sign ? 1 : 0);
+            if(sign && pad == '0'){
+                *p++ = sign;
+                sign = 0;
+            }
+            while(total < width){
+                *p++ = pad;
+                total++;
+            }
+            if(sign)
+                *p++ = sign;
+            while(n > 0)
+                *p++ = tmp[--n];
+        }
+    }
+    *p = 0;
+    va_end(ap);
+    return (int)(p - buf);
+}
 
 
 /**
@@ -509,31 +596,22 @@ static int img_load(void)
 typedef struct {
     uint32_t magic;
     uint32_t seq;
-    uint16_t year;
-    uint8_t  month;
-    uint8_t  date;
-    uint8_t  hour;
-    uint8_t  minute;
-    uint8_t  second;
-    uint8_t  wday;
-    uint8_t  l_year;
-    uint8_t  l_month;
-    uint8_t  l_date;
-    uint8_t  clock_face;
-    uint8_t  h24_format;
+    int32_t  vals[14];
+    int16_t  tz2_offset_min;
     int8_t   sleep_begin;
     int8_t   sleep_end;
-    uint8_t  reserved0;
-    int16_t  tz2_offset_min;
-    uint16_t reserved1;
-    int32_t  cal_minute;
-    int32_t  fixup_value;
-    int32_t  ev_day;
+    uint8_t  h24_format;
+    uint8_t  res[3];
     char     tz2_label[12];
     char     ev_text[40];
-    uint8_t  pad[32];
     uint32_t crc;
 } clock_nv_t;
+
+static int * const nv_i32_ptrs[14] = {
+    &cal_minute, &clock_fixup_value, &ev_day,
+    &year, &month, &date, &hour, &minute, &second, &wday,
+    &l_year, &l_month, &l_date, &clock_face,
+};
 
 static uint32_t nv_seq = 0;
 static uint8_t  nv_next_slot = 0;
@@ -541,52 +619,33 @@ static uint8_t  nv_dirty = 0;
 
 static int clock_nv_valid(const clock_nv_t *r)
 {
-    if(r->magic != NV_MAGIC)
+    if(r->magic != NV_MAGIC || r->vals[0] < 0)
         return 0;
-    if(crc32(0, r, sizeof(*r) - 4) != r->crc)
+    if((uint32_t)(r->vals[3] - 2020) >= 80u || (uint32_t)r->vals[4] >= 12u || (uint32_t)r->vals[5] >= 31u)
         return 0;
-    if(r->cal_minute < 0)
+    if((uint32_t)r->vals[6] >= 24u || (uint32_t)r->vals[7] >= 60u || (uint32_t)r->vals[8] >= 60u || (uint32_t)r->vals[9] >= 7u)
         return 0;
-    if(r->year < 2020 || r->year > 2099)
+    if((uint32_t)r->vals[10] >= 32u || (uint32_t)(r->vals[11] & 0x7f) >= 12u || (uint32_t)r->vals[12] >= 30u)
         return 0;
-    if(r->month >= 12 || r->date >= 31 || r->wday >= 7)
+    if((uint32_t)r->vals[13] >= FACE_COUNT || r->tz2_offset_min < -840 || r->tz2_offset_min > 840)
         return 0;
-    if(r->hour >= 24 || r->minute >= 60 || r->second >= 60)
-        return 0;
-    if(r->l_year >= 32 || (r->l_month & 0x7f) >= 12 || r->l_date >= 30)
-        return 0;
-    if(r->clock_face >= FACE_COUNT)
-        return 0;
-    if(r->tz2_offset_min < -840 || r->tz2_offset_min > 840)
-        return 0;
-    return 1;
+    return crc32(0, r, sizeof(*r) - 4) == r->crc;
 }
 
-static void clock_nv_write(void)
+static __attribute__((noinline)) void clock_nv_write(void)
 {
     clock_nv_t rec;
+    int i;
 
     memset(&rec, 0, sizeof(rec));
     rec.magic = NV_MAGIC;
     rec.seq   = ++nv_seq;
-    rec.year  = (uint16_t)year;
-    rec.month = (uint8_t)month;
-    rec.date  = (uint8_t)date;
-    rec.hour  = (uint8_t)hour;
-    rec.minute= (uint8_t)minute;
-    rec.second= (uint8_t)second;
-    rec.wday  = (uint8_t)wday;
-    rec.l_year= (uint8_t)l_year;
-    rec.l_month = (uint8_t)l_month;
-    rec.l_date= (uint8_t)l_date;
-    rec.clock_face = (uint8_t)clock_face;
-    rec.h24_format = h24_format ? 1 : 0;
+    for(i = 0; i < 14; i++)
+        rec.vals[i] = *nv_i32_ptrs[i];
     rec.sleep_begin = (int8_t)sleep_begin;
     rec.sleep_end   = (int8_t)sleep_end;
+    rec.h24_format  = h24_format ? 1 : 0;
     rec.tz2_offset_min = tz2_offset_min;
-    rec.cal_minute  = cal_minute;
-    rec.fixup_value = clock_fixup_value;
-    rec.ev_day      = ev_day;
     memcpy(rec.tz2_label, tz2_label, sizeof(rec.tz2_label) - 1);
     memcpy(rec.ev_text, ev_text, sizeof(rec.ev_text) - 1);
     rec.crc = crc32(0, &rec, sizeof(rec) - 4);
@@ -637,24 +696,12 @@ void clock_nv_load(void)
         return;
 
     nv_seq = rec.seq;
-    year   = rec.year;
-    month  = rec.month;
-    date   = rec.date;
-    hour   = rec.hour;
-    minute = rec.minute;
-    second = rec.second;
-    wday   = rec.wday;
-    l_year = rec.l_year;
-    l_month= rec.l_month;
-    l_date = rec.l_date;
-    clock_face = rec.clock_face;
+    for(i = 0; i < 14; i++)
+        *nv_i32_ptrs[i] = rec.vals[i];
     h24_format = rec.h24_format ? 1 : 0;
-    sleep_begin = (rec.sleep_begin >= 0 && rec.sleep_begin <= 23) ? rec.sleep_begin : -1;
-    sleep_end   = (rec.sleep_end   >= 0 && rec.sleep_end   <= 23) ? rec.sleep_end   : -1;
+    sleep_begin = ((uint32_t)rec.sleep_begin < 24u) ? rec.sleep_begin : -1;
+    sleep_end   = ((uint32_t)rec.sleep_end < 24u) ? rec.sleep_end : -1;
     tz2_offset_min = rec.tz2_offset_min;
-    cal_minute = rec.cal_minute;
-    clock_fixup_value = rec.fixup_value;
-    ev_day = rec.ev_day;
     memcpy(tz2_label, rec.tz2_label, sizeof(tz2_label));
     tz2_label[sizeof(tz2_label) - 1] = 0;
     memcpy(ev_text, rec.ev_text, sizeof(ev_text));
@@ -688,14 +735,34 @@ static __attribute__((noinline)) void fmt_volt(char *buf)
     sprintf(buf, "%d.%02dV", bv / 100, bv % 100);
 }
 
-static void fmt_clock_str(char *buf)
+static __attribute__((noinline)) void fmt_hhmm(char *buf, int h, int m)
+{
+    sprintf(buf, "%02d:%02d", h, m);
+}
+
+static __attribute__((noinline)) void fmt_clock_str(char *buf)
 {
     if(h24_format){
-        sprintf(buf, "%02d:%02d", hour, minute);
+        fmt_hhmm(buf, hour, minute);
     }else{
         int h = (hour % 12 == 0) ? 12 : (hour % 12);
         sprintf(buf, "%2d:%02d", h, minute);
     }
+}
+
+static __attribute__((noinline)) int draw_am_badge(int x, int y)
+{
+    int am_r = x + text_width("ÂM") + 5;
+    draw_round_box(x, y - 1, am_r, y + 14, BLACK);
+    draw_text(x + 3, y, "ÂM", WHITE);
+    return am_r;
+}
+
+static __attribute__((noinline)) void draw_ampm_badge(int px, int py)
+{
+    char *ampm = (hour >= 12) ? "CH" : "SA";
+    draw_round_box(px, py, px + text_width(ampm) + 6, py + 13, BLACK);
+    draw_text(px + 3, py, ampm, WHITE);
 }
 
 static __attribute__((noinline)) void fmt_lunar(char *buf)
@@ -723,7 +790,7 @@ static __attribute__((noinline)) void epd_kick(int mode)
 }
 
 /* Face 0: modern minimalist desk clock with header bar & footer pills */
-static void face_clock(void)
+static __attribute__((noinline)) void face_clock(void)
 {
     char tbuf[48];
     int big, bh, cw, cx, cy, sy, div_top, div_bot;
@@ -758,13 +825,8 @@ static void face_clock(void)
     draw_text(cx, cy, tbuf, BLACK);
 
     select_font(0);
-    if(!h24_format){
-        char *ampm = (hour>=12)? "CH" : "SA";
-        int px = cx+cw+4;
-        int py = cy+bh-17;
-        draw_round_box(px, py, px+text_width(ampm)+6, py+13, BLACK);
-        draw_text(px+3, py, ampm, WHITE);
-    }
+    if(!h24_format)
+        draw_ampm_badge(cx + cw + 4, cy + bh - 17);
 
     // Bottom footer: inverted AM badge + lunar date, plus sleep/BLE badges on right
     draw_hline(div_bot, 6, ui_w-7, BLACK);
@@ -772,10 +834,7 @@ static void face_clock(void)
     if(sy+15>ui_h)
         sy = ui_h-15;
 
-    int am_w = text_width("ÂM");
-    int am_r = 6 + am_w + 5;
-    draw_round_box(6, sy-1, am_r, sy+14, BLACK);
-    draw_text(9, sy, "ÂM", WHITE);
+    int am_r = draw_am_badge(6, sy);
     {
         char lbuf[16];
         fmt_lunar(lbuf);
@@ -851,7 +910,7 @@ static void draw_month_grid(int x0, int cell, int wy, int gy, int rh, int font_i
 
 
 /* Face 1: desk calendar card with inverted weekday strip & today pill */
-static void face_calendar(void)
+static __attribute__((noinline)) void face_calendar(void)
 {
     char tbuf[40];
     int cell, wy, gy, rh;
@@ -862,7 +921,7 @@ static void face_calendar(void)
     sprintf(tbuf, "Tháng %d / %d", month+1, year);
     draw_text(6, 2, tbuf, BLACK);
 
-    sprintf(tbuf, "%02d:%02d", hour, minute);
+    fmt_hhmm(tbuf, hour, minute);
     {
         int clk_w = text_width(tbuf);
         int px = ui_w-6-(clk_w+10);
@@ -896,14 +955,14 @@ static __attribute__((noinline)) void draw_hdr_bar(const char *title, char *rtxt
 }
 
 /* Face 3: event countdown card + note */
-static void face_event(void)
+static __attribute__((noinline)) void face_event(void)
 {
     char tbuf[112];
     char *label;
     int dd = 0, has = 0, nw, lw, cx1, cx2, ny, lines;
 
     // Solid dark header bar with title + live time + BT status
-    sprintf(tbuf, "%02d:%02d", hour, minute);
+    fmt_hhmm(tbuf, hour, minute);
     draw_hdr_bar("SỰ KIỆN", tbuf);
 
     // Right countdown card + left event title
@@ -951,7 +1010,7 @@ static void face_event(void)
 
 
 /* Face 4: 2-column split dashboard + tear-off calendar card + 7-day strip */
-static void face_dashboard(void)
+static __attribute__((noinline)) void face_dashboard(void)
 {
     char tbuf[48];
     char vbuf[16];
@@ -967,10 +1026,7 @@ static void face_dashboard(void)
 
     // Left top row: AM badge + lunar date, and battery voltage on right
     {
-        int am_w = text_width("ÂM");
-        int am_r = 6 + am_w + 5;
-        draw_round_box(6, 3, am_r, 17, BLACK);
-        draw_text(9, 3, "ÂM", WHITE);
+        int am_r = draw_am_badge(6, 3);
         fmt_lunar(tbuf);
         draw_text(am_r+4, 3, tbuf, BLACK);
     }
@@ -1041,7 +1097,7 @@ static void face_dashboard(void)
 
 
 /* Face 5: extra-large minimalist clock + single clean volt/date footer */
-static void face_minimal(void)
+static __attribute__((noinline)) void face_minimal(void)
 {
     char tbuf[48];
     char vbuf[16];
@@ -1067,13 +1123,8 @@ static void face_minimal(void)
     draw_text(cx, cy, tbuf, BLACK);
 
     select_font(0);
-    if(!h24_format){
-        char *ampm = (hour>=12)? "CH" : "SA";
-        int px = cx+cw+4;
-        int py = cy+bh-17;
-        draw_round_box(px, py, px+text_width(ampm)+6, py+13, BLACK);
-        draw_text(px+3, py, ampm, WHITE);
-    }
+    if(!h24_format)
+        draw_ampm_badge(cx + cw + 4, cy + bh - 17);
 
     draw_hline(div_bot, 10, ui_w-11, BLACK);
     draw_bt_status(ui_w-17, 4, BLACK);
@@ -1089,7 +1140,7 @@ static void face_minimal(void)
 
 
 /* Face 6: full-screen notes & reminders board */
-static void face_notes(void)
+static __attribute__((noinline)) void face_notes(void)
 {
     char tbuf[64];
     char vbuf[16];
@@ -1140,7 +1191,7 @@ static void draw_progress_bar(int x, int y, int w, int h, int val, int maxv)
 
 
 /* Face 7: Pomodoro / minute countdown timer */
-static void face_timer(void)
+static __attribute__((noinline)) void face_timer(void)
 {
     char tbuf[48];
     char vbuf[16];
@@ -1188,7 +1239,7 @@ static void face_timer(void)
 
 
 /* Face 8: day/month/year progress + system telemetry */
-static void face_progress(void)
+static __attribute__((noinline)) void face_progress(void)
 {
     char tbuf[48];
     char vbuf[16];
@@ -1199,7 +1250,7 @@ static void face_progress(void)
     int dmin = hour*60 + minute;
     int bx = 50, bw = ui_w - bx - 66;
 
-    sprintf(tbuf, "%02d:%02d", hour, minute);
+    fmt_hhmm(tbuf, hour, minute);
     draw_hdr_bar("TIẾN ĐỘ", tbuf);
 
     draw_text(6, 22, "Ngày", BLACK);
@@ -1225,7 +1276,7 @@ static void face_progress(void)
 
 
 /* Face 9: dual world clock (local + configurable 2nd timezone) */
-static void face_world(void)
+static __attribute__((noinline)) void face_world(void)
 {
     char tbuf[48];
     char vbuf[16];
@@ -1257,7 +1308,7 @@ static void face_world(void)
     draw_round_box(lx1, 22, lx2, 36, BLACK);
     draw_center_box(lx1, card_w, 22, "VIỆT NAM", WHITE);
     select_font(4);
-    sprintf(tbuf, "%02d:%02d", hour, minute);
+    fmt_hhmm(tbuf, hour, minute);
     draw_center_box(lx1, card_w, 43, tbuf, BLACK);
     select_font(0);
     sprintf(tbuf, "%d/%d/%d", date+1, month+1, year);
@@ -1268,7 +1319,7 @@ static void face_world(void)
     draw_round_box(rx1, 22, rx2, 36, BLACK);
     draw_center_box(rx1, card_w, 22, tz2_label, WHITE);
     select_font(4);
-    sprintf(tbuf, "%02d:%02d", h2, m2);
+    fmt_hhmm(tbuf, h2, m2);
     draw_center_box(rx1, card_w, 43, tbuf, BLACK);
     select_font(0);
     sprintf(tbuf, "%s (%+dh)", shift_str, tz2_offset_min/60);
@@ -1820,37 +1871,19 @@ void clock_draw(int flags)
             draw_center(58, "Gửi ảnh qua BLE", BLACK);
         }
     }else{
+        static void (* const face_tbl[FACE_COUNT])(void) = {
+            face_clock, face_calendar, NULL, face_event,
+            face_dashboard, face_minimal, face_notes, face_timer,
+            face_progress, face_world, face_analog, face_horse,
+            face_week_vert, face_pet, face_setup,
+        };
         fb_clear();
         img_valid = 0;
 
-        if(clock_face==0 && cal_minute<0)
+        if(clock_face == 0 && cal_minute < 0)
             face_setup();
-        else if(clock_face==1)
-            face_calendar();
-        else if(clock_face==3)
-            face_event();
-        else if(clock_face==4)
-            face_dashboard();
-        else if(clock_face==5)
-            face_minimal();
-        else if(clock_face==6)
-            face_notes();
-        else if(clock_face==7)
-            face_timer();
-        else if(clock_face==8)
-            face_progress();
-        else if(clock_face==9)
-            face_world();
-        else if(clock_face==10)
-            face_analog();
-        else if(clock_face==11)
-            face_horse();
-        else if(clock_face==12)
-            face_week_vert();
-        else if(clock_face==13)
-            face_pet();
-        else if(clock_face==14)
-            face_setup();
+        else if((unsigned)clock_face < FACE_COUNT && face_tbl[clock_face])
+            face_tbl[clock_face]();
         else
             face_clock();
     }
@@ -1956,25 +1989,26 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
     uint8_t *v = (uint8_t*)param->value;
     int len = param->length;
 
+    int draw_mode = -1, need_save = 0, need_push = 0;
+
     if(v[0] >= 0x90 && v[0] <= 0x9d && anim_active)
         anim_stop(0);
 
     switch(v[0]){
     case 0x90:
         h24_format = !h24_format;
-        clock_nv_save();
-        clock_draw(DRAW_BT|UPDATE_FLY);
+        need_save = 1;
+        draw_mode = UPDATE_FLY;
         break;
 
     case 0x91:
     {
         int was_setup = (cal_minute < 0);
         clock_set(v);
-        clock_nv_save();
-        clock_draw(DRAW_BT | (was_setup ? UPDATE_FAST : UPDATE_FLY));
+        need_save = 1;
+        draw_mode = was_setup ? UPDATE_FAST : UPDATE_FLY;
         clock_print();
-        if(app_connection_idx!=-1)
-            clock_push();
+        need_push = 1;
     } break;
 
     case 0x92:
@@ -1985,31 +2019,28 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
         printk("Calibration: %d\n", diff_sec);
         clock_fixup_set(diff_sec, cal_minute);
         cal_minute = 0;
-        clock_nv_save();
-        if(app_connection_idx!=-1)
-            clock_push();
+        need_save = 1;
+        need_push = 1;
     } break;
 
     case 0x93:
         clock_face = (v[1] < FACE_COUNT)? v[1] : (v[1] % FACE_COUNT);
         clock_img_rx = 0;
-        clock_nv_save();
-        clock_draw(DRAW_BT|UPDATE_FAST);
-        if(app_connection_idx!=-1)
-            clock_push();
+        need_save = 1;
+        draw_mode = UPDATE_FAST;
+        need_push = 1;
         break;
 
     case 0x94:
         clock_face = (clock_face+1)%FACE_COUNT;
         clock_img_rx = 0;
-        clock_nv_save();
-        clock_draw(DRAW_BT|UPDATE_FAST);
-        if(app_connection_idx!=-1)
-            clock_push();
+        need_save = 1;
+        draw_mode = UPDATE_FAST;
+        need_push = 1;
         break;
 
     case 0x95:
-        clock_draw(DRAW_BT|UPDATE_FAST);
+        draw_mode = UPDATE_FAST;
         break;
 
     case 0x96:
@@ -2020,8 +2051,8 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
             sleep_begin = v[1];
             sleep_end = v[2];
         }
-        clock_nv_save();
-        clock_draw(DRAW_BT|UPDATE_FLY);
+        need_save = 1;
+        draw_mode = UPDATE_FLY;
         break;
 
     case 0x97:
@@ -2041,10 +2072,9 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
         ev_text[n] = 0;
 
         clock_face = 3;
-        clock_nv_save();
-        clock_draw(DRAW_BT | ((prev_face != clock_face)? UPDATE_FAST : UPDATE_FLY));
-        if(app_connection_idx!=-1)
-            clock_push();
+        need_save = 1;
+        draw_mode = (prev_face != clock_face)? UPDATE_FAST : UPDATE_FLY;
+        need_push = 1;
     } break;
 
     case 0x98:
@@ -2059,13 +2089,13 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
             note_text[cur+n] = 0;
         }
         if(clock_face==3 || clock_face==6)
-            clock_draw(DRAW_BT|UPDATE_FLY);
+            draw_mode = UPDATE_FLY;
     } break;
 
     case 0x99:
         note_text[0] = 0;
         if(clock_face==3 || clock_face==6)
-            clock_draw(DRAW_BT|UPDATE_FLY);
+            draw_mode = UPDATE_FLY;
         break;
 
     case 0x9a:
@@ -2087,10 +2117,9 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
         clock_img_rx = 0;
         img_save();
         clock_face = 2;
-        clock_nv_save();
-        clock_draw(DRAW_BT|UPDATE_FLY);
-        if(app_connection_idx!=-1)
-            clock_push();
+        need_save = 1;
+        draw_mode = UPDATE_FLY;
+        need_push = 1;
         break;
 
     case 0x9c:
@@ -2114,9 +2143,8 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
             timer_state = 0;
         }
         if(clock_face==7)
-            clock_draw(DRAW_BT | ((prev_face != clock_face)? UPDATE_FAST : UPDATE_FLY));
-        if(app_connection_idx!=-1)
-            clock_push();
+            draw_mode = (prev_face != clock_face)? UPDATE_FAST : UPDATE_FLY;
+        need_push = 1;
     } break;
 
     case 0x9d:
@@ -2134,10 +2162,9 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
             }
         }
         clock_face = 9;
-        clock_nv_save();
-        clock_draw(DRAW_BT | ((prev_face != clock_face)? UPDATE_FAST : UPDATE_FLY));
-        if(app_connection_idx!=-1)
-            clock_push();
+        need_save = 1;
+        draw_mode = (prev_face != clock_face)? UPDATE_FAST : UPDATE_FLY;
+        need_push = 1;
     } break;
 
     case 0x9e:
@@ -2215,6 +2242,13 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
         }
         break;
     }
+
+    if(need_save)
+        clock_nv_save();
+    if(draw_mode >= 0)
+        clock_draw(DRAW_BT | draw_mode);
+    if(need_push && app_connection_idx != -1)
+        clock_push();
 }
 
 

@@ -151,7 +151,7 @@ static void read_otp_value(void)
 
 	// 生成广播名称（格式：DLG-CLOCK-XXYYZZ，XXYYZZ为蓝牙地址后三段）
 	u8 *ba = (u8*)&ba0;
-	sprintf(adv_name+2, "DLG-CLOCK-%02x%02x%02x", ba[2], ba[1], ba[0]);
+	mini_sprintf(adv_name+2, "DLG-CLOCK-%02x%02x%02x", ba[2], ba[1], ba[0]);
 	int name_len = strlen(adv_name+2);
 	
 	// 如果设备名称未设置，则使用生成的名称
