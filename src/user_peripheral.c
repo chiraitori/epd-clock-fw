@@ -54,6 +54,7 @@ timer_hnd app_param_update_request_timer_used   __SECTION_ZERO("retention_mem_ar
 static timer_hnd bt_redraw_timer_used           __SECTION_ZERO("retention_mem_area0");
 
 int adv_state = 0;                          // 广播状态：0-未广播，1-正在广播
+static uint8_t adv_fast_burst = 1;          // 1: fast 250ms burst (20s), 0: steady eco beacon
 static int otp_btaddr[2];                      // 从OTP读取的蓝牙地址
 static int otp_boot;                           // 从OTP读取的启动相关数据
 static char adv_name[20];                      // 广播名称缓冲区
@@ -190,6 +191,7 @@ void user_app_init(void)
 	first_timer_trigger = 0; // 初始化第一次触发标志
 
 	adv_state = 0; // 初始化为未广播状态
+	adv_fast_burst = 1; // Fast discovery burst right after boot
 	fspi_config(0x00030605); // 配置FSPI接口
 
 	selflash(otp_boot); // 根据OTP启动数据执行自闪存操作
@@ -290,6 +292,10 @@ static void app_clock_timer_cb(void)
 		clock_nv_save();
 	}
 
+	// Keep BLE discoverable even during quiet hours or image transfer.
+	if(app_connection_idx==-1 && !adv_state)
+		user_app_adv_start();
+
 	// 正在接收图片时不要重绘，避免破坏传输缓冲区（超时后自动恢复）
 	if(clock_img_rx){
 		clock_img_rx -= 1;
@@ -381,6 +387,15 @@ void user_app_adv_start(void)
 
     // 获取广播命令结构
 	struct gapm_start_advertise_cmd* cmd = app_easy_gap_undirected_advertise_get_active();
+	if(adv_fast_burst){
+		cmd->intv_min = MS_TO_BLESLOTS(250);
+		cmd->intv_max = MS_TO_BLESLOTS(250);
+	}else{
+		uint16_t eco_intv = clock_quiet() ? MS_TO_BLESLOTS(1522.5) : MS_TO_BLESLOTS(1022.5);
+		cmd->intv_min = eco_intv;
+		cmd->intv_max = eco_intv;
+	}
+
 	// 添加设备名称AD结构
 	app_add_ad_struct(cmd, adv_name, adv_name[0]+1, 1);
 
@@ -391,8 +406,13 @@ void user_app_adv_start(void)
 	vbuf[3] = (EPD_VERSION>>8)&0xff;
 	app_add_ad_struct(cmd, vbuf, vbuf[0]+1, 1);
 
-	// 启动带超时的无向广播
-	app_easy_gap_undirected_advertise_with_timeout_start(user_default_hnd_conf.advertise_period, NULL);
+	if(adv_fast_burst){
+		// Fast 250ms burst for 20s after boot/disconnect for instant discovery.
+		app_easy_gap_undirected_advertise_with_timeout_start(MS_TO_TIMERUNITS(20000), NULL);
+	}else{
+		// Continuous eco beacon (1.02s day / 1.52s quiet): low power and never goes deaf.
+		app_easy_gap_undirected_advertise_start();
+	}
 	printk("\nuser_app_adv_start! %s\n", adv_name+2);
 }
 
@@ -428,8 +448,10 @@ void user_app_connection(uint8_t connection_idx, struct gapc_connection_req_ind 
     // 检查连接是否有效
     if (app_env[connection_idx].conidx != GAP_INVALID_CONIDX)
     {
+        app_easy_gap_advertise_with_timeout_stop();
         app_connection_idx = connection_idx; // 更新连接索引
         adv_state = 0; // Connected stops undirected advertising in controller
+        adv_fast_burst = 0;
 
 		// 打印连接参数
 		printk("  interval: %d\n", param->con_interval);
@@ -467,6 +489,10 @@ void user_app_adv_undirect_complete(uint8_t status)
 {
 	printk("user_app_adv_undirect_complete: %02x\n", status);
 	adv_state = 0;
+	if(app_connection_idx == -1 && status == GAP_ERR_CANCELED){
+		adv_fast_burst = 0;
+		user_app_adv_start();
+	}
 }
 
 
@@ -488,8 +514,10 @@ void user_app_disconnect(struct gapc_disconnect_ind const *param)
         app_param_update_request_timer_used = EASY_TIMER_INVALID_TIMER;
     }
 
+	app_easy_gap_advertise_with_timeout_stop();
 	app_connection_idx = -1; // 重置连接索引为无效值
 	adv_state = 0; // 标记为未广播
+	adv_fast_burst = 1; // Fast 250ms burst after disconnect for quick reconnect
 	clock_img_rx = 0; // 放弃未完成的图片传输
 	if(ota_state){
 		ota_state = 0; // Ensure failed/aborted OTA unlocks screen updates on disconnect

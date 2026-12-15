@@ -59,7 +59,7 @@
  ****************************************************************************************
  */
 
-#define EPD_VERSION 0xA50f0009
+#define EPD_VERSION 0xA50f000A
 
 
 /*
@@ -121,11 +121,11 @@ static const struct advertise_configuration user_adv_conf = {
 
     .addr_src = APP_CFG_ADDR_SRC(USER_CFG_ADDRESS_MODE),
 
-    /// Minimum interval for advertising
-    .intv_min = MS_TO_BLESLOTS(687.5),                    // 687.5ms
+    /// Minimum interval for advertising (fast burst overridden at runtime to 250ms; steady eco ~1.02s)
+    .intv_min = MS_TO_BLESLOTS(1022.5),
 
     /// Maximum interval for advertising
-    .intv_max = MS_TO_BLESLOTS(687.5),                    // 687.5ms
+    .intv_max = MS_TO_BLESLOTS(1022.5),
 
     /**
      *  Advertising channels map:
@@ -308,18 +308,18 @@ static const struct gapm_configuration user_gapm_conf = {
 static const struct connection_param_configuration user_connection_param_conf = {
     /// Connection interval minimum measured in ble double slots (1.25ms)
     /// use the macro MS_TO_DOUBLESLOTS to convert from milliseconds (ms) to double slots
-    .intv_min = MS_TO_DOUBLESLOTS(10),
+    .intv_min = MS_TO_DOUBLESLOTS(20),
 
     /// Connection interval maximum measured in ble double slots (1.25ms)
     /// use the macro MS_TO_DOUBLESLOTS to convert from milliseconds (ms) to double slots
-    .intv_max = MS_TO_DOUBLESLOTS(20),
+    .intv_max = MS_TO_DOUBLESLOTS(40),
 
-    /// Latency measured in connection events
-    .latency = 0,
+    /// Latency measured in connection events (skip idle polls to save battery)
+    .latency = 3,
 
     /// Supervision timeout measured in timer units (10 ms)
     /// use the macro MS_TO_TIMERUNITS to convert from milliseconds (ms) to timer units
-    .time_out = MS_TO_TIMERUNITS(2500),
+    .time_out = MS_TO_TIMERUNITS(4000),
 
     /// Minimum Connection Event Duration measured in ble double slots (1.25ms)
     /// use the macro MS_TO_DOUBLESLOTS to convert from milliseconds (ms) to double slots
@@ -342,12 +342,12 @@ static const struct default_handlers_configuration  user_default_hnd_conf = {
     // Possible values:
     //  - DEF_ADV_FOREVER
     //  - DEF_ADV_WITH_TIMEOUT
-    .adv_scenario = DEF_ADV_WITH_TIMEOUT,
+    .adv_scenario = DEF_ADV_FOREVER,
 
     // Configure the advertise period in case of DEF_ADV_WITH_TIMEOUT.
     // It is measured in timer units (3 min). Use MS_TO_TIMERUNITS macro to convert
     // from milliseconds (ms) to timer units.
-    .advertise_period = MS_TO_TIMERUNITS(30000),
+    .advertise_period = MS_TO_TIMERUNITS(20000),
 
     // Configure the security start operation of the default handlers
     // if the security is enabled (CFG_APP_SECURITY)
