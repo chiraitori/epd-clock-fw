@@ -1963,6 +1963,7 @@ static __attribute__((noinline)) void ota_draw_screen(int pct, int done_bytes, i
 /*
  * Long value write handler (0xFF01).
  *
+ *  0x8F  factory reset  [1..2] = 'R','T' (0x52,0x54)
  *  0x90  toggle 24h / 12h                       (no payload)
  *  0x91  set clock (unchanged web format)
  *  0x92  clock calibration [1..2] = diff seconds (LE)
@@ -1991,10 +1992,67 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 
     int draw_mode = -1, need_save = 0, need_push = 0;
 
-    if(v[0] >= 0x90 && v[0] <= 0x9d && anim_active)
+    if(((v[0] >= 0x90 && v[0] <= 0x9d) || v[0] == 0x8f) && anim_active)
         anim_stop(0);
 
     switch(v[0]){
+    case 0x8f:
+        if(len >= 3 && v[1] == 0x52 && v[2] == 0x54){
+            if(epd_refreshing){
+                if(epd_wait_hnd != EASY_TIMER_INVALID_TIMER){
+                    app_easy_timer_cancel(epd_wait_hnd);
+                    epd_wait_hnd = EASY_TIMER_INVALID_TIMER;
+                }
+                epd_refreshing = 0;
+                epd_wait_ticks = 0;
+                pending_draw_flags = -1;
+                for(int w = 0; w < 80 && epd_busy(); w++)
+                    delay_ms(5);
+                if(!epd_busy())
+                    epd_cmd1(0x10, 0x01);
+                epd_power(0);
+                epd_hw_close();
+            }
+
+            fspi_init();
+            sf_sector_erase(ERASE_4K, NV_ADDR, 1);
+            sf_sector_erase(ERASE_4K, IMG_ADDR + 0x0000, 1);
+            sf_sector_erase(ERASE_4K, IMG_ADDR + 0x1000, 1);
+            sf_sector_erase(ERASE_4K, IMG_ADDR + 0x2000, 1);
+            sf_sector_erase(ERASE_4K, IMG_ADDR + 0x3000, 1);
+            fspi_exit();
+
+            nv_seq = 0;
+            nv_next_slot = 0;
+            nv_dirty = 0;
+            img_valid = 0;
+            clock_img_rx = 0;
+
+            year = 2025; month = 0; date = 0; wday = 3;
+            l_year = 4; l_month = 11; l_date = 1;
+            hour = 0; minute = 0; second = 0;
+            cal_minute = -1;
+            h24_format = 1;
+            clock_face = 0;
+            sleep_begin = -1;
+            sleep_end = -1;
+            ev_text[0] = 0;
+            ev_day = 0;
+            note_text[0] = 0;
+            timer_total = 0;
+            timer_rem = 0;
+            timer_state = 0;
+            tz2_offset_min = 120;
+            memcpy(tz2_label, "TOKYO", 6);
+            app_clock_reset_state();
+
+            if(!(scr_mode & EPD_BWR))
+                memset(fb_rr, 0xff, fb_bytes);
+            draw_mode = UPDATE_FULL;
+            need_push = 1;
+        }
+        break;
+
     case 0x90:
         h24_format = !h24_format;
         need_save = 1;

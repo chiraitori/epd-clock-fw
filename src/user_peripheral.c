@@ -306,8 +306,8 @@ static void app_clock_timer_cb(void)
 	if(clock_quiet() || anim_active)
 		return;
 
-	// Keep minute updates flicker-free; fast-clean hourly and full-clean every 6h or new day.
-	if(stat>=4 || (stat>=3 && (hour%6)==0)){
+	// Keep minute updates flicker-free; fast-clean hourly and full-clean every 4h or new day.
+	if(stat>=4 || (stat>=3 && (hour%4)==0)){
 		flags = DRAW_BT | UPDATE_FULL;
 	}else if(stat>=3){
 		flags = DRAW_BT | UPDATE_FAST;
@@ -340,6 +340,14 @@ void app_clock_timer_restart(void)
 	
 	// 第一次在整分钟触发，之后每60秒触发一次
 	app_clock_timer_used = app_easy_timer(remaining_seconds*100, app_clock_timer_cb);
+}
+
+void app_clock_reset_state(void)
+{
+	clock_interval = 60;
+	clock_fixup_value = 0;
+	clock_fixup_count = 0;
+	app_clock_timer_restart();
 }
 
 
