@@ -401,7 +401,7 @@ void clock_push(void)
     req->value[3] = date+1;
     req->value[4] = hour;
     req->value[5] = minute;
-    req->value[6] = second;
+    req->value[6] = clock_live_second();
     req->value[7] = (cal_minute&0xff);
     req->value[8] = (cal_minute>>8 )&0xff;
     req->value[9] = (cal_minute>>16)&0xff;

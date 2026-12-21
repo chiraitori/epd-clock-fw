@@ -103,6 +103,8 @@ void app_clock_timer_restart(void);
 
 void app_clock_reset_state(void);
 
+int clock_live_second(void);
+
 void clock_fixup_set(int diff_sec, int minutes);
 
 /**

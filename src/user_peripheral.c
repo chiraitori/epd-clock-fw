@@ -33,6 +33,7 @@
 #include "user_custs1_impl.h"        // 自定义服务1实现
 #include "user_custs1_def.h"         // 自定义服务1定义
 #include "co_bt.h"                   // 蓝牙协议协议相关定义
+#include "lld_evt.h"                 // BLE 625us 硬件时隙计数器
 #include "hw_otpc.h"                 // OTP控制器硬件接口
 
 #include "epd.h"                     // EPD电子纸屏幕驱动
@@ -60,10 +61,18 @@ static int otp_boot;                           // 从OTP读取的启动相关数
 static char adv_name[20];                      // 广播名称缓冲区
 char *bt_id = adv_name+12;                     // 蓝牙ID在广播名称中的起始位置
 int clock_interval;                            // 时钟更新间隔（秒）
-int clock_fixup_value;                         // 时钟修正值
-int clock_fixup_count;                         // 时钟修正计数器
+int clock_fixup_value;                         // 时钟修正值 (1/4096 of 10ms per minute)
+int clock_fixup_count;                         // 时钟修正计数器 (1/4096 of 625us slot)
 static int first_timer_trigger = 0;            // 标志：是否为第一次定时器触发（用于整分钟对齐）
 static int first_update_seconds = 0;           // 第一次触发时需要更新的秒数
+static uint32_t clock_last_slots               __SECTION_ZERO("retention_mem_area0");
+static uint32_t clock_target_slots             __SECTION_ZERO("retention_mem_area0");
+static uint8_t  clock_slots_valid              __SECTION_ZERO("retention_mem_area0");
+
+#define BLE_SLOTS_MASK      0x07FFFFFFUL
+#define BLE_SLOTS_HALF      0x04000000UL
+#define BLE_SLOTS_PER_SEC   1600UL
+#define BLE_SLOTS_PER_MIN   96000UL
 
 // EPD版本信息（used/volatile确保不被链接器--gc-sections裁剪，用于OTA/WEB版本检测）
 const volatile u32 epd_version[3] __attribute__((used)) = {0xF9A51379, ~0xF9A51379, EPD_VERSION};
@@ -223,41 +232,56 @@ void user_app_init(void)
  */
 void clock_fixup_set(int diff_sec, int minutes)
 {
-	// 计算新的修正值（基于4096精度的分数计算）
-	int new_fixup_value = diff_sec*100*4096/minutes;
+	if(minutes <= 0)
+		return;
+	// 计算新的修正值（基于4096精度的10ms/分计算，使用64位防溢出）
+	int new_fixup_value = (int)(((int64_t)diff_sec * 100LL * 4096LL) / (int64_t)minutes);
 	clock_fixup_value += new_fixup_value; // 累积修正值
 }
 
 
 /**
  ****************************************************************************************
- * @brief 应用时钟修正值
- * @return 本次需要调整的毫秒数
- * @note 从累积的修正计数器中提取整数部分作为本次调整值，保留余数
+ * @brief 应用时钟修正值（625us BLE slot 精度，比10ms精确16倍）
+ * @return 本次需要调整的 BLE slot 数 (1 slot = 625us)
  ****************************************************************************************
  */
-static int clock_fixup(void)
+static int clock_fixup_slots(void)
 {
 	int value;
 
-	clock_fixup_count += clock_fixup_value; // 累积修正计数
+	clock_fixup_count += clock_fixup_value * 16; // 10ms = 16 BLE slots
 
-	value = clock_fixup_count>>12; // 右移12位（除以4096）得到整数部分
-	clock_fixup_count &= 0xfff;    // 保留低12位作为余数
+	value = clock_fixup_count >> 12; // 除以4096得到整slot调整量
+	clock_fixup_count &= 0xfff;      // 保留低12位作为亚slot余数
 
-	return value; // 返回本次调整的毫秒数
+	return value;
+}
+
+int clock_live_second(void)
+{
+	if(!clock_slots_valid)
+		return second;
+	uint32_t now_slots = lld_evt_time_get();
+	uint32_t elapsed = (now_slots - clock_last_slots) & BLE_SLOTS_MASK;
+	if(elapsed >= BLE_SLOTS_HALF)
+		return second;
+	int live = second + (int)(elapsed / BLE_SLOTS_PER_SEC);
+	if(live > 59)
+		live = 59;
+	return live;
 }
 
 extern int adcval;  // ADC电压值变量
 /**
  ****************************************************************************************
  * @brief 应用时钟定时器回调函数
- *        定时更新时钟、推送时钟数据、处理屏幕显示，并根据需要重启广播
+ *        锚定 lld_evt_time_get() 625us 硬件时隙网格，彻底消除唤醒延迟累积误差
  ****************************************************************************************
  */
 static void app_clock_timer_cb(void)
 {
-	int adj = clock_fixup(); // 获取时钟修正值
+	uint32_t now_slots = lld_evt_time_get();
 	int update_seconds;
 	int stat;
 	int flags;
@@ -270,11 +294,45 @@ static void app_clock_timer_cb(void)
 		update_seconds = clock_interval;
 	}
 
-	// 重启定时器，应用修正后的间隔（单位：10ms，故乘以100）
-	app_clock_timer_used = app_easy_timer(clock_interval*100+adj, app_clock_timer_cb);
-
 	// 更新时钟并打印
 	stat = clock_update(update_seconds);
+
+	// 推进硬件锚点到下一个整分钟（含625us精度晶振修正），并自动补齐可能跳过的分钟
+	if(!clock_slots_valid) {
+		clock_last_slots = now_slots;
+		clock_target_slots = (now_slots + (uint32_t)clock_interval * BLE_SLOTS_PER_SEC) & BLE_SLOTS_MASK;
+		clock_slots_valid = 1;
+	} else {
+		int adj_slots = clock_fixup_slots();
+		int32_t step = (int32_t)clock_interval * (int32_t)BLE_SLOTS_PER_SEC + adj_slots;
+		if(step < (int32_t)BLE_SLOTS_PER_SEC)
+			step = (int32_t)BLE_SLOTS_PER_SEC;
+		clock_last_slots = clock_target_slots;
+		clock_target_slots = (clock_target_slots + (uint32_t)step) & BLE_SLOTS_MASK;
+
+		int guard = 0;
+		while((((now_slots - clock_target_slots) & BLE_SLOTS_MASK) < BLE_SLOTS_HALF) && guard < 10) {
+			int s2 = clock_update(clock_interval);
+			if(s2 > stat) stat = s2;
+			adj_slots = clock_fixup_slots();
+			step = (int32_t)clock_interval * (int32_t)BLE_SLOTS_PER_SEC + adj_slots;
+			if(step < (int32_t)BLE_SLOTS_PER_SEC)
+				step = (int32_t)BLE_SLOTS_PER_SEC;
+			clock_last_slots = clock_target_slots;
+			clock_target_slots = (clock_target_slots + (uint32_t)step) & BLE_SLOTS_MASK;
+			guard++;
+		}
+	}
+
+	// 计算距下一个精确锚点的剩余10ms tick（自动抵消本次唤醒/调度延迟）
+	uint32_t rem_slots = (clock_target_slots - now_slots) & BLE_SLOTS_MASK;
+	uint32_t delay_10ms = (rem_slots + 8UL) >> 4;
+	if(delay_10ms < 1UL)
+		delay_10ms = 1UL;
+	if(delay_10ms > 6500UL)
+		delay_10ms = (uint32_t)clock_interval * 100UL;
+	app_clock_timer_used = app_easy_timer(delay_10ms, app_clock_timer_cb);
+
 	clock_print();
 
 	// 如果已连接，则推送时钟数据
@@ -287,8 +345,8 @@ static void app_clock_timer_cb(void)
 		adc1_update();
 	}
 
-	// Persist time & settings every minute so power loss never drops back to setup
-	if(stat>=1){
+	// Persist time & settings hourly (BLE commands save immediately) to protect flash & power
+	if(stat>=3){
 		clock_nv_save();
 	}
 
@@ -337,9 +395,15 @@ void app_clock_timer_restart(void)
 	
 	// 标记为第一次触发，用于在回调中正确处理时钟更新
 	first_timer_trigger = 1;
+
+	// 记录当前625us硬件时隙锚点，确保后续整分钟零累积漂移
+	uint32_t now_slots = lld_evt_time_get();
+	clock_last_slots = now_slots;
+	clock_target_slots = (now_slots + (uint32_t)remaining_seconds * BLE_SLOTS_PER_SEC) & BLE_SLOTS_MASK;
+	clock_slots_valid = 1;
 	
 	// 第一次在整分钟触发，之后每60秒触发一次
-	app_clock_timer_used = app_easy_timer(remaining_seconds*100, app_clock_timer_cb);
+	app_clock_timer_used = app_easy_timer((uint32_t)remaining_seconds * 100UL, app_clock_timer_cb);
 }
 
 void app_clock_reset_state(void)
@@ -399,7 +463,7 @@ void user_app_adv_start(void)
 		cmd->intv_min = MS_TO_BLESLOTS(250);
 		cmd->intv_max = MS_TO_BLESLOTS(250);
 	}else{
-		uint16_t eco_intv = clock_quiet() ? MS_TO_BLESLOTS(1522.5) : MS_TO_BLESLOTS(1022.5);
+		uint16_t eco_intv = clock_quiet() ? MS_TO_BLESLOTS(4000) : MS_TO_BLESLOTS(2500);
 		cmd->intv_min = eco_intv;
 		cmd->intv_max = eco_intv;
 	}
